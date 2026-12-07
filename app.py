@@ -1,7 +1,10 @@
 import base64
+import hashlib
 import io
 import json
 import os
+import re
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -28,18 +31,221 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 load_dotenv()
 
-st.set_page_config(page_title="AI Buddy", page_icon="✨", layout="centered")
+st.set_page_config(page_title="My AI Assistant", page_icon="✨", layout="centered")
 
-HISTORY_FILE = Path(__file__).with_name("chat_history.json")
+DB_FILE = Path(__file__).with_name("users_data.db")
 MAX_HISTORY_MESSAGES = 6
 MAX_SINGLE_MSG_CHARS = 3500
+
+
+# ---------------- DATABASE & AUTH ----------------
+def get_db():
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            phone TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_chats (
+            chat_id TEXT PRIMARY KEY,
+            phone TEXT NOT NULL,
+            title TEXT NOT NULL,
+            model TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            messages_json TEXT NOT NULL,
+            FOREIGN KEY (phone) REFERENCES users(phone)
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def hash_password(password: str, phone: str) -> str:
+    salted = f"{phone}:{password}:my_ai_assistant_salt".encode("utf-8")
+    return hashlib.sha256(salted).hexdigest()
+
+
+def valid_phone(phone: str) -> bool:
+    return bool(re.fullmatch(r"\d{10}", phone.strip()))
+
+
+def register_user(name: str, phone: str, password: str) -> tuple[bool, str]:
+    clean_phone = phone.strip()
+    clean_name = name.strip()
+    if len(clean_name) < 2:
+        return False, "Kam se kam 2 letters ka naam dalein."
+    if not valid_phone(clean_phone):
+        return False, "10-digit valid mobile number dalein."
+    if len(password) < 4:
+        return False, "Password/PIN kam se kam 4 characters ka rakhein."
+
+    conn = get_db()
+    cur = conn.execute("SELECT phone FROM users WHERE phone = ?", (clean_phone,))
+    if cur.fetchone():
+        return False, "Ye mobile number pehle se registered hai. Login karein."
+
+    conn.execute(
+        "INSERT INTO users (phone, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        (
+            clean_phone,
+            clean_name,
+            hash_password(password, clean_phone),
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+    )
+    conn.commit()
+    return True, "Account ban gaya! Ab Login karein."
+
+
+def authenticate_user(phone: str, password: str) -> tuple[bool, str]:
+    clean_phone = phone.strip()
+    conn = get_db()
+    cur = conn.execute(
+        "SELECT name, password_hash FROM users WHERE phone = ?", (clean_phone,)
+    )
+    row = cur.fetchone()
+    if not row:
+        return False, "Is mobile number se koi account nahi mila."
+    name, stored_hash = row
+    if stored_hash != hash_password(password, clean_phone):
+        return False, "Galat password/PIN."
+    return True, name
+
+
+def load_user_chats(phone: str) -> dict:
+    conn = get_db()
+    cur = conn.execute(
+        """
+        SELECT chat_id, title, model, updated_at, messages_json
+        FROM user_chats
+        WHERE phone = ?
+        ORDER BY rowid DESC
+        """,
+        (phone,),
+    )
+    chats = {}
+    for chat_id, title, model, updated_at, messages_json in cur.fetchall():
+        try:
+            msgs = json.loads(messages_json)
+        except Exception:
+            msgs = []
+        chats[chat_id] = {
+            "id": chat_id,
+            "title": title,
+            "model": model,
+            "updated_at": updated_at,
+            "messages": msgs,
+        }
+    return chats
+
+
+def save_single_chat(phone: str, chat_data: dict) -> None:
+    clean_msgs = []
+    for m in chat_data.get("messages", []):
+        clean_msgs.append(
+            {
+                "role": m.get("role", "user"),
+                "content": str(m.get("content", ""))[:MAX_SINGLE_MSG_CHARS],
+                "display_text": str(m.get("display_text", m.get("content", "")))[
+                    :MAX_SINGLE_MSG_CHARS
+                ],
+                "file_label": m.get("file_label"),
+            }
+        )
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT INTO user_chats (chat_id, phone, title, model, updated_at, messages_json)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+            title = excluded.title,
+            model = excluded.model,
+            updated_at = excluded.updated_at,
+            messages_json = excluded.messages_json
+        """,
+        (
+            chat_data["id"],
+            phone,
+            chat_data.get("title", "Nayi Chat"),
+            chat_data.get("model", ""),
+            chat_data.get("updated_at", ""),
+            json.dumps(clean_msgs, ensure_ascii=False),
+        ),
+    )
+    conn.commit()
+
+
+def delete_single_chat(phone: str, chat_id: str) -> None:
+    conn = get_db()
+    conn.execute(
+        "DELETE FROM user_chats WHERE phone = ? AND chat_id = ?", (phone, chat_id)
+    )
+    conn.commit()
+
+
+# ---------------- LOGIN GATE ----------------
+if "auth_user" not in st.session_state:
+    st.session_state.auth_user = None
+
+if st.session_state.auth_user is None:
+    st.title("🔐 My AI Assistant — Login")
+    st.caption("Apni personal chat history aur ML workspace access karne ke liye login karein.")
+
+    tab_login, tab_signup = st.tabs(["Login", "Naya Account Banayein"])
+
+    with tab_login:
+        with st.form("login_form"):
+            l_phone = st.text_input("Mobile Number (10 digits)", max_chars=10)
+            l_pass = st.text_input("Password / PIN", type="password")
+            login_btn = st.form_submit_button("Login Karein", use_container_width=True)
+            if login_btn:
+                ok, res = authenticate_user(l_phone, l_pass)
+                if ok:
+                    st.session_state.auth_user = {
+                        "phone": l_phone.strip(),
+                        "name": res,
+                    }
+                    st.session_state.pop("chats", None)
+                    st.session_state.pop("active_chat_id", None)
+                    st.rerun()
+                else:
+                    st.error(res)
+
+    with tab_signup:
+        with st.form("signup_form"):
+            s_name = st.text_input("Aapka Naam")
+            s_phone = st.text_input("Mobile Number (10 digits)", max_chars=10)
+            s_pass = st.text_input("Password / PIN Banayein (min 4 chars)", type="password")
+            signup_btn = st.form_submit_button("Register Karein", use_container_width=True)
+            if signup_btn:
+                ok, msg = register_user(s_name, s_phone, s_pass)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+    st.stop()
+
+
+# ---------------- LOGGED-IN APP ----------------
+current_user = st.session_state.auth_user
+user_phone = current_user["phone"]
+user_name = current_user["name"]
 
 api_key = os.getenv("GROQ_API_KEY") or st.sidebar.text_input(
     "Apni Groq API Key dalein", type="password"
 )
 
 if not api_key:
-    st.info("AI Buddy shuru karne ke liye `.env` file ya sidebar mein apni Groq API key dalein.")
+    st.info("Assistant chalane ke liye `.env` / Secrets ya sidebar mein Groq API key dalein.")
     st.stop()
 
 
@@ -67,15 +273,15 @@ def get_available_models(key: str) -> list[str]:
 
 client = get_client(api_key)
 
-SYSTEM_INSTRUCTION = """
-Tum AI Buddy ho—ek sharp, action-oriented Data Science, Analytics, aur App/Web Builder collaborator.
-Kabhi bhi ye mat kaho ki "main ek AI hoon", "main file access nahi kar sakta", ya "ye code khud run kar lo" jab direct analysis ya output manga ho.
+SYSTEM_INSTRUCTION = f"""
+Tum My AI Assistant ho, aur abhi tum {user_name} ke private workspace mein baat kar rahe ho.
+Kabhi bhi ye mat kaho ki "main file access nahi kar sakta" ya "ye code khud run kar lo" jab direct analysis ya code manga ho.
 
 Rules:
-1. Context mein jo dataset summary, train-test split results, aur ML model metrics (Accuracy, F1, R2, RMSE, top features, clusters) diye gaye hain, unke aadhar par seedha direct jawab, model comparison, aur practical insights do.
-2. Agar user prediction, feature impact, ya next steps pooche, toh unhi real numbers ko cite karke clear points mein batao.
-3. Agar user website, landing page, dashboard, ya app maange, toh complete working code aur quick setup steps turant do.
-4. Natural Hinglish mein crisp, clear, aur structured jawab do.
+1. Context mein jo dataset summary, train-test split results, aur ML model metrics (Accuracy, F1, R2, RMSE, top features, clusters) diye gaye hain, unke aadhar par seedha jawab, model comparison, aur insights do.
+2. Agar user prediction, feature impact, ya next steps pooche, toh unhi real numbers ko cite karke points mein batao.
+3. Agar user website, dashboard, ya app maange, toh complete working code turant do.
+4. Natural Hinglish mein crisp aur structured jawab do.
 """
 
 st.markdown(
@@ -116,54 +322,17 @@ st.markdown(
 )
 
 
-def load_all_chats() -> dict:
-    if not HISTORY_FILE.exists():
-        return {}
-    try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_all_chats(chats_data: dict) -> None:
-    lean_chats = {}
-    for cid, cdata in chats_data.items():
-        clean_msgs = []
-        for m in cdata.get("messages", []):
-            clean_msgs.append(
-                {
-                    "role": m.get("role", "user"),
-                    "content": str(m.get("content", ""))[:MAX_SINGLE_MSG_CHARS],
-                    "display_text": str(m.get("display_text", m.get("content", "")))[
-                        :MAX_SINGLE_MSG_CHARS
-                    ],
-                    "file_label": m.get("file_label"),
-                }
-            )
-        lean_chats[cid] = {
-            "id": cdata.get("id", cid),
-            "title": cdata.get("title", "Nayi Chat"),
-            "model": cdata.get("model", ""),
-            "updated_at": cdata.get("updated_at", ""),
-            "messages": clean_msgs,
-        }
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(lean_chats, f, ensure_ascii=False, indent=2)
-
-
 def make_chat_title(messages: list[dict]) -> str:
     for msg in messages:
         if msg.get("role") == "user":
             text = (msg.get("display_text") or msg.get("content") or "").strip()
             if text:
-                return text[:32] + ("..." if len(text) > 32 else "")
+                return text[:30] + ("..." if len(text) > 30 else "")
     return "Nayi Chat"
 
 
 def create_new_chat_entry(model_name: str) -> dict:
-    chat_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    chat_id = f"{user_phone}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
     return {
         "id": chat_id,
         "title": "Nayi Chat",
@@ -456,28 +625,35 @@ def stream_groq_reply(
             yield delta
 
 
-if "chats" not in st.session_state:
-    st.session_state.chats = load_all_chats()
-
 available_models = get_available_models(api_key)
+
+if "chats" not in st.session_state:
+    st.session_state.chats = load_user_chats(user_phone)
 
 if (
     "active_chat_id" not in st.session_state
     or st.session_state.active_chat_id not in st.session_state.chats
 ):
     if st.session_state.chats:
-        latest_id = list(st.session_state.chats.keys())[0]
-        st.session_state.active_chat_id = latest_id
+        st.session_state.active_chat_id = list(st.session_state.chats.keys())[0]
     else:
         new_entry = create_new_chat_entry(available_models[0])
         st.session_state.chats[new_entry["id"]] = new_entry
         st.session_state.active_chat_id = new_entry["id"]
-        save_all_chats(st.session_state.chats)
+        save_single_chat(user_phone, new_entry)
 
 active_chat = st.session_state.chats[st.session_state.active_chat_id]
 
 with st.sidebar:
-    st.title("⚙️ AI Buddy Controls")
+    st.markdown(f"👤 **{user_name}** (`{user_phone}`)")
+    if st.button("🚪 Logout", use_container_width=True):
+        st.session_state.auth_user = None
+        st.session_state.pop("chats", None)
+        st.session_state.pop("active_chat_id", None)
+        st.rerun()
+
+    st.divider()
+    st.title("⚙️ Controls")
 
     if st.button("➕ New Chat", use_container_width=True):
         new_entry = create_new_chat_entry(available_models[0])
@@ -485,7 +661,7 @@ with st.sidebar:
         updated_chats.update(st.session_state.chats)
         st.session_state.chats = updated_chats
         st.session_state.active_chat_id = new_entry["id"]
-        save_all_chats(st.session_state.chats)
+        save_single_chat(user_phone, new_entry)
         st.rerun()
 
     default_model = active_chat.get("model", available_models[0])
@@ -504,35 +680,36 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("🕒 Chat History")
+    st.subheader("🕒 Aapki Chat History")
 
-    if st.session_state.chats:
-        for chat_id, chat_item in list(st.session_state.chats.items()):
-            title = chat_item.get("title") or "Nayi Chat"
-            is_current = chat_id == st.session_state.active_chat_id
-            btn_label = f"{'▶ ' if is_current else '💬 '}{title}"
-            if st.button(
-                btn_label,
-                key=f"chat_btn_{chat_id}",
-                use_container_width=True,
-                type="primary" if is_current else "secondary",
-            ):
-                st.session_state.active_chat_id = chat_id
-                st.rerun()
+    for chat_id, chat_item in list(st.session_state.chats.items()):
+        title = chat_item.get("title") or "Nayi Chat"
+        is_current = chat_id == st.session_state.active_chat_id
+        btn_label = f"{'▶ ' if is_current else '💬 '}{title}"
+        if st.button(
+            btn_label,
+            key=f"chat_btn_{chat_id}",
+            use_container_width=True,
+            type="primary" if is_current else "secondary",
+        ):
+            st.session_state.active_chat_id = chat_id
+            st.rerun()
 
     if len(st.session_state.chats) > 0:
         st.divider()
         if st.button("🗑️ Delete Current Chat", use_container_width=True):
-            del st.session_state.chats[st.session_state.active_chat_id]
+            del_id = st.session_state.active_chat_id
+            delete_single_chat(user_phone, del_id)
+            del st.session_state.chats[del_id]
             if not st.session_state.chats:
                 fresh = create_new_chat_entry(selected_model)
                 st.session_state.chats[fresh["id"]] = fresh
+                save_single_chat(user_phone, fresh)
             st.session_state.active_chat_id = list(st.session_state.chats.keys())[0]
-            save_all_chats(st.session_state.chats)
             st.rerun()
 
-st.title("✨ AI Buddy")
-st.caption("Multi-Model Data Science + Train-Test Split + Charts + Website/App Builder")
+st.title("✨ My AI Assistant")
+st.caption(f"Welcome, {user_name} — Private Data Science, ML & Code Workspace")
 
 for msg in active_chat["messages"]:
     with st.chat_message(msg["role"]):
@@ -553,7 +730,7 @@ if uploaded_file is not None:
         f"📎 Attached: **{uploaded_file.name}** — ab neeche apna prompt likh kar Send dabao."
     )
 
-prompt = st.chat_input("AI Buddy se kuch bhi puchiye...")
+prompt = st.chat_input("My AI Assistant se kuch bhi puchiye...")
 
 if prompt and prompt.strip():
     prompt_text = prompt.strip()
@@ -610,7 +787,7 @@ if prompt and prompt.strip():
     active_chat["messages"].append(user_msg)
     active_chat["title"] = make_chat_title(active_chat["messages"])
     active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
-    save_all_chats(st.session_state.chats)
+    save_single_chat(user_phone, active_chat)
 
     with st.chat_message("user"):
         if file_label:
@@ -635,7 +812,7 @@ if prompt and prompt.strip():
 
         for attempt in range(2):
             try:
-                with st.spinner("AI Buddy models aur insights tayar kar raha hai..."):
+                with st.spinner("My AI Assistant models aur insights tayar kar raha hai..."):
                     reply = st.write_stream(
                         stream_groq_reply(client, selected_model, messages_payload)
                     )
@@ -656,6 +833,6 @@ if prompt and prompt.strip():
                 }
             )
             active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
-            save_all_chats(st.session_state.chats)
+            save_single_chat(user_phone, active_chat)
         else:
             st.error(f"Error details: {last_error}")
