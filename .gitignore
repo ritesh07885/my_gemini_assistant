@@ -1,1 +1,5 @@
 .env
+users_data.db
+chat_history.json
+__pycache__/
+*.pyc
