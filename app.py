@@ -1,0 +1,661 @@
+import base64
+import io
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+from groq import Groq
+from sklearn.cluster import KMeans
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    mean_squared_error,
+    r2_score,
+)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+load_dotenv()
+
+st.set_page_config(page_title="AI Buddy", page_icon="✨", layout="centered")
+
+HISTORY_FILE = Path(__file__).with_name("chat_history.json")
+MAX_HISTORY_MESSAGES = 6
+MAX_SINGLE_MSG_CHARS = 3500
+
+api_key = os.getenv("GROQ_API_KEY") or st.sidebar.text_input(
+    "Apni Groq API Key dalein", type="password"
+)
+
+if not api_key:
+    st.info("AI Buddy shuru karne ke liye `.env` file ya sidebar mein apni Groq API key dalein.")
+    st.stop()
+
+
+@st.cache_resource
+def get_client(key: str) -> Groq:
+    return Groq(api_key=key)
+
+
+@st.cache_data(ttl=300)
+def get_available_models(key: str) -> list[str]:
+    excluded_words = ("whisper", "orpheus", "guard", "safeguard")
+    try:
+        temp_client = Groq(api_key=key)
+        models_resp = temp_client.models.list()
+        model_ids = [
+            m.id
+            for m in models_resp.data
+            if getattr(m, "id", None)
+            and not any(word in m.id.lower() for word in excluded_words)
+        ]
+        return sorted(model_ids) if model_ids else ["llama-3.1-8b-instant"]
+    except Exception:
+        return ["llama-3.1-8b-instant"]
+
+
+client = get_client(api_key)
+
+SYSTEM_INSTRUCTION = """
+Tum AI Buddy ho—ek sharp, action-oriented Data Science, Analytics, aur App/Web Builder collaborator.
+Kabhi bhi ye mat kaho ki "main ek AI hoon", "main file access nahi kar sakta", ya "ye code khud run kar lo" jab direct analysis ya output manga ho.
+
+Rules:
+1. Context mein jo dataset summary, train-test split results, aur ML model metrics (Accuracy, F1, R2, RMSE, top features, clusters) diye gaye hain, unke aadhar par seedha direct jawab, model comparison, aur practical insights do.
+2. Agar user prediction, feature impact, ya next steps pooche, toh unhi real numbers ko cite karke clear points mein batao.
+3. Agar user website, landing page, dashboard, ya app maange, toh complete working code aur quick setup steps turant do.
+4. Natural Hinglish mein crisp, clear, aur structured jawab do.
+"""
+
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-bottom: 6.5rem;
+    }
+    [data-testid="stFileUploader"] {
+        position: fixed;
+        bottom: 1.05rem;
+        right: 4.5rem;
+        width: auto !important;
+        z-index: 999;
+    }
+    [data-testid="stFileUploader"] > label,
+    [data-testid="stFileUploaderDropzoneInstructions"],
+    [data-testid="stFileUploaderFile"],
+    [data-testid="stFileUploaderDeleteBtn"] {
+        display: none !important;
+    }
+    [data-testid="stFileUploader"] section {
+        padding: 0 !important;
+        margin: 0 !important;
+        border: none !important;
+        background: transparent !important;
+        min-height: unset !important;
+    }
+    [data-testid="stFileUploader"] button {
+        border-radius: 0.65rem;
+        padding: 0.35rem 0.65rem;
+        font-size: 0.78rem;
+        white-space: nowrap;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def load_all_chats() -> dict:
+    if not HISTORY_FILE.exists():
+        return {}
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_all_chats(chats_data: dict) -> None:
+    lean_chats = {}
+    for cid, cdata in chats_data.items():
+        clean_msgs = []
+        for m in cdata.get("messages", []):
+            clean_msgs.append(
+                {
+                    "role": m.get("role", "user"),
+                    "content": str(m.get("content", ""))[:MAX_SINGLE_MSG_CHARS],
+                    "display_text": str(m.get("display_text", m.get("content", "")))[
+                        :MAX_SINGLE_MSG_CHARS
+                    ],
+                    "file_label": m.get("file_label"),
+                }
+            )
+        lean_chats[cid] = {
+            "id": cdata.get("id", cid),
+            "title": cdata.get("title", "Nayi Chat"),
+            "model": cdata.get("model", ""),
+            "updated_at": cdata.get("updated_at", ""),
+            "messages": clean_msgs,
+        }
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(lean_chats, f, ensure_ascii=False, indent=2)
+
+
+def make_chat_title(messages: list[dict]) -> str:
+    for msg in messages:
+        if msg.get("role") == "user":
+            text = (msg.get("display_text") or msg.get("content") or "").strip()
+            if text:
+                return text[:32] + ("..." if len(text) > 32 else "")
+    return "Nayi Chat"
+
+
+def create_new_chat_entry(model_name: str) -> dict:
+    chat_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return {
+        "id": chat_id,
+        "title": "Nayi Chat",
+        "model": model_name,
+        "updated_at": datetime.now().strftime("%d %b, %I:%M %p"),
+        "messages": [],
+    }
+
+
+def load_dataframe(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(uploaded_file.getvalue()))
+    return pd.read_excel(io.BytesIO(uploaded_file.getvalue()))
+
+
+def build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
+    work_X = X.copy()
+    num_cols = work_X.select_dtypes(include="number").columns.tolist()
+    cat_cols = [c for c in work_X.columns if c not in num_cols]
+
+    safe_cat_cols = []
+    for c in cat_cols:
+        nunique = work_X[c].nunique(dropna=True)
+        if nunique <= 25:
+            safe_cat_cols.append(c)
+        else:
+            work_X[c] = work_X[c].astype(str).str.slice(0, 20)
+            if work_X[c].nunique(dropna=True) <= 25:
+                safe_cat_cols.append(c)
+
+    transformers = []
+    if num_cols:
+        num_pipe = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]
+        )
+        transformers.append(("num", num_pipe, num_cols))
+
+    if safe_cat_cols:
+        cat_pipe = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore", max_categories=15)),
+            ]
+        )
+        transformers.append(("cat", cat_pipe, safe_cat_cols))
+
+    return ColumnTransformer(transformers=transformers, sparse_threshold=0.3)
+
+
+def run_ml_suite(
+    df: pd.DataFrame,
+    target_col: str | None,
+    test_size: float = 0.2,
+    random_state: int = 42,
+) -> tuple[str, plt.Figure | None]:
+    clean_df = df.dropna(axis=1, how="all").copy()
+    orig_rows, orig_cols = clean_df.shape
+    lines = [
+        f"Dataset: {orig_rows} rows x {orig_cols} cols",
+        f"Columns: {', '.join(map(str, clean_df.columns[:12]))}",
+    ]
+
+    if orig_rows < 10 or orig_cols < 2:
+        return "\n".join(lines) + "\nInsufficient rows/cols for ML split.", None
+
+    ml_df = clean_df
+    if len(ml_df) > 25000:
+        ml_df = ml_df.sample(n=25000, random_state=random_state)
+        lines.append("ML sampled to 25,000 rows for RAM safety.")
+
+    if not target_col or target_col == "(None - Clustering / EDA)":
+        num_df = ml_df.select_dtypes(include="number").dropna()
+        if num_df.shape[1] >= 1 and len(num_df) >= 6:
+            n_clusters = min(3, max(2, len(num_df) // 4))
+            scaler = StandardScaler()
+            scaled = scaler.fit_transform(num_df.astype(np.float32))
+            km = KMeans(n_clusters=n_clusters, random_state=random_state, n_init=10)
+            labels = km.fit_predict(scaled)
+            counts = pd.Series(labels).value_counts().to_dict()
+            lines.append(f"KMeans ({n_clusters} clusters) counts: {counts}")
+
+            fig, ax = plt.subplots(figsize=(6, 3.2))
+            ax.bar([f"Cluster {k}" for k in counts.keys()], list(counts.values()))
+            ax.set_title("Cluster Distribution")
+            ax.set_ylabel("Rows")
+            plt.tight_layout()
+            return "\n".join(lines)[:2000], fig
+
+        return "\n".join(lines)[:2000], None
+
+    work_df = ml_df.dropna(subset=[target_col]).copy()
+    if len(work_df) < 10:
+        return "\n".join(lines) + "\nTarget column has too few non-null rows.", None
+
+    X = work_df.drop(columns=[target_col])
+    y = work_df[target_col]
+
+    is_classification = (
+        y.dtype == "object"
+        or str(y.dtype).startswith(("bool", "category"))
+        or y.nunique() <= 10
+    )
+
+    stratify_arg = y if (is_classification and y.value_counts().min() >= 2) else None
+    try:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=stratify_arg
+        )
+    except Exception:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=random_state
+        )
+
+    prep = build_preprocessor(X_train)
+    fig, ax = plt.subplots(figsize=(6, 3.2))
+
+    if is_classification:
+        y_train_enc, uniques = pd.factorize(y_train)
+        y_test_enc = pd.Categorical(y_test, categories=uniques).codes
+        valid_mask = y_test_enc >= 0
+        X_test_v = X_test.iloc[valid_mask]
+        y_test_v = y_test_enc[valid_mask]
+
+        log_clf = Pipeline(
+            [("prep", prep), ("model", LogisticRegression(max_iter=400))]
+        )
+        rf_clf = Pipeline(
+            [
+                ("prep", prep),
+                (
+                    "model",
+                    RandomForestClassifier(
+                        n_estimators=80, max_depth=14, n_jobs=-1, random_state=random_state
+                    ),
+                ),
+            ]
+        )
+
+        log_clf.fit(X_train, y_train_enc)
+        rf_clf.fit(X_train, y_train_enc)
+
+        log_pred = log_clf.predict(X_test_v)
+        rf_pred = rf_clf.predict(X_test_v)
+
+        avg_mode = "binary" if len(uniques) == 2 else "weighted"
+        log_acc = accuracy_score(y_test_v, log_pred)
+        rf_acc = accuracy_score(y_test_v, rf_pred)
+        rf_f1 = f1_score(y_test_v, rf_pred, average=avg_mode, zero_division=0)
+
+        importances = rf_clf.named_steps["model"].feature_importances_
+        feat_names = rf_clf.named_steps["prep"].get_feature_names_out()
+        top_idx = np.argsort(importances)[::-1][:6]
+        top_feats = [
+            (str(feat_names[i])[-22:], round(float(importances[i]), 3)) for i in top_idx
+        ]
+
+        lines.extend(
+            [
+                f"Task: Classification | Target: {target_col} | Split: {int((1-test_size)*100)}/{int(test_size*100)}",
+                f"LogisticRegression Test Acc: {log_acc:.3f}",
+                f"RandomForest Test Acc: {rf_acc:.3f} | F1: {rf_f1:.3f}",
+                f"Top features (RF): {top_feats}",
+            ]
+        )
+
+        ax.barh([t[0] for t in top_feats][::-1], [t[1] for t in top_feats][::-1])
+        ax.set_title(f"Top Features for {target_col}")
+        ax.set_xlabel("Importance")
+    else:
+        y_train_num = pd.to_numeric(y_train, errors="coerce")
+        y_test_num = pd.to_numeric(y_test, errors="coerce")
+        tr_ok = y_train_num.notna()
+        te_ok = y_test_num.notna()
+
+        ridge_reg = Pipeline([("prep", prep), ("model", Ridge(alpha=1.0))])
+        rf_reg = Pipeline(
+            [
+                ("prep", prep),
+                (
+                    "model",
+                    RandomForestRegressor(
+                        n_estimators=80, max_depth=14, n_jobs=-1, random_state=random_state
+                    ),
+                ),
+            ]
+        )
+
+        ridge_reg.fit(X_train.loc[tr_ok], y_train_num.loc[tr_ok])
+        rf_reg.fit(X_train.loc[tr_ok], y_train_num.loc[tr_ok])
+
+        r_pred = ridge_reg.predict(X_test.loc[te_ok])
+        f_pred = rf_reg.predict(X_test.loc[te_ok])
+
+        r_r2 = r2_score(y_test_num.loc[te_ok], r_pred)
+        f_r2 = r2_score(y_test_num.loc[te_ok], f_pred)
+        f_rmse = float(np.sqrt(mean_squared_error(y_test_num.loc[te_ok], f_pred)))
+
+        importances = rf_reg.named_steps["model"].feature_importances_
+        feat_names = rf_reg.named_steps["prep"].get_feature_names_out()
+        top_idx = np.argsort(importances)[::-1][:6]
+        top_feats = [
+            (str(feat_names[i])[-22:], round(float(importances[i]), 3)) for i in top_idx
+        ]
+
+        lines.extend(
+            [
+                f"Task: Regression | Target: {target_col} | Split: {int((1-test_size)*100)}/{int(test_size*100)}",
+                f"Ridge Test R2: {r_r2:.3f}",
+                f"RandomForest Test R2: {f_r2:.3f} | RMSE: {f_rmse:.3f}",
+                f"Top features (RF): {top_feats}",
+            ]
+        )
+
+        ax.barh([t[0] for t in top_feats][::-1], [t[1] for t in top_feats][::-1])
+        ax.set_title(f"Top Drivers for {target_col}")
+        ax.set_xlabel("Importance")
+
+    plt.tight_layout()
+    return "\n".join(lines)[:2200], fig
+
+
+def extract_pdf_context(uploaded_file) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return f"[PDF File: {uploaded_file.name}] Install pypdf for text extraction."
+
+    reader = PdfReader(io.BytesIO(uploaded_file.getvalue()))
+    pages_text = []
+    for i, page in enumerate(reader.pages[:10]):
+        txt = (page.extract_text() or "").strip()
+        if txt:
+            pages_text.append(f"[Page {i + 1}] {txt}")
+
+    joined = "\n".join(pages_text)[:2200]
+    if not joined:
+        return f"[PDF File: {uploaded_file.name}] No selectable text found."
+    return f"[EXTRACTED PDF: {uploaded_file.name} | Pages: {len(reader.pages)}]\n{joined}"
+
+
+def build_messages_payload(
+    history: list[dict],
+    system_prompt: str,
+    image_b64: str | None = None,
+    image_mime: str | None = None,
+) -> list[dict]:
+    payload = [{"role": "system", "content": system_prompt.strip()}]
+    recent_history = history[-MAX_HISTORY_MESSAGES:]
+
+    for idx, msg in enumerate(recent_history):
+        text_val = str(msg.get("content", ""))[:MAX_SINGLE_MSG_CHARS]
+        is_last_user = (idx == len(recent_history) - 1) and msg.get("role") == "user"
+
+        if is_last_user and image_b64 and image_mime:
+            payload.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text_val},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{image_mime};base64,{image_b64}"
+                            },
+                        },
+                    ],
+                }
+            )
+        else:
+            payload.append({"role": msg.get("role", "user"), "content": text_val})
+    return payload
+
+
+def stream_groq_reply(
+    groq_client: Groq, model_name: str, messages_payload: list[dict]
+):
+    stream = groq_client.chat.completions.create(
+        model=model_name,
+        messages=messages_payload,
+        temperature=0.45,
+        stream=True,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
+
+
+if "chats" not in st.session_state:
+    st.session_state.chats = load_all_chats()
+
+available_models = get_available_models(api_key)
+
+if (
+    "active_chat_id" not in st.session_state
+    or st.session_state.active_chat_id not in st.session_state.chats
+):
+    if st.session_state.chats:
+        latest_id = list(st.session_state.chats.keys())[0]
+        st.session_state.active_chat_id = latest_id
+    else:
+        new_entry = create_new_chat_entry(available_models[0])
+        st.session_state.chats[new_entry["id"]] = new_entry
+        st.session_state.active_chat_id = new_entry["id"]
+        save_all_chats(st.session_state.chats)
+
+active_chat = st.session_state.chats[st.session_state.active_chat_id]
+
+with st.sidebar:
+    st.title("⚙️ AI Buddy Controls")
+
+    if st.button("➕ New Chat", use_container_width=True):
+        new_entry = create_new_chat_entry(available_models[0])
+        updated_chats = {new_entry["id"]: new_entry}
+        updated_chats.update(st.session_state.chats)
+        st.session_state.chats = updated_chats
+        st.session_state.active_chat_id = new_entry["id"]
+        save_all_chats(st.session_state.chats)
+        st.rerun()
+
+    default_model = active_chat.get("model", available_models[0])
+    model_idx = (
+        available_models.index(default_model) if default_model in available_models else 0
+    )
+    selected_model = st.selectbox("Model", available_models, index=model_idx)
+    active_chat["model"] = selected_model
+
+    st.divider()
+    st.subheader("🧪 DS & ML Settings")
+    test_pct = st.slider("Test Split (%)", min_value=10, max_value=40, value=20, step=5)
+    selected_target = st.text_input(
+        "Target Column (optional)",
+        placeholder="e.g. target / price / churn",
+    )
+
+    st.divider()
+    st.subheader("🕒 Chat History")
+
+    if st.session_state.chats:
+        for chat_id, chat_item in list(st.session_state.chats.items()):
+            title = chat_item.get("title") or "Nayi Chat"
+            is_current = chat_id == st.session_state.active_chat_id
+            btn_label = f"{'▶ ' if is_current else '💬 '}{title}"
+            if st.button(
+                btn_label,
+                key=f"chat_btn_{chat_id}",
+                use_container_width=True,
+                type="primary" if is_current else "secondary",
+            ):
+                st.session_state.active_chat_id = chat_id
+                st.rerun()
+
+    if len(st.session_state.chats) > 0:
+        st.divider()
+        if st.button("🗑️ Delete Current Chat", use_container_width=True):
+            del st.session_state.chats[st.session_state.active_chat_id]
+            if not st.session_state.chats:
+                fresh = create_new_chat_entry(selected_model)
+                st.session_state.chats[fresh["id"]] = fresh
+            st.session_state.active_chat_id = list(st.session_state.chats.keys())[0]
+            save_all_chats(st.session_state.chats)
+            st.rerun()
+
+st.title("✨ AI Buddy")
+st.caption("Multi-Model Data Science + Train-Test Split + Charts + Website/App Builder")
+
+for msg in active_chat["messages"]:
+    with st.chat_message(msg["role"]):
+        if msg.get("file_label"):
+            st.caption(f"📎 {msg['file_label']}")
+        st.markdown(msg.get("display_text", msg["content"]))
+
+uploader_key = f"uploader_{st.session_state.active_chat_id}_{len(active_chat['messages'])}"
+uploaded_file = st.file_uploader(
+    "Attach file",
+    type=["png", "jpg", "jpeg", "webp", "pdf", "csv", "xlsx", "xls"],
+    key=uploader_key,
+    label_visibility="collapsed",
+)
+
+if uploaded_file is not None:
+    st.caption(
+        f"📎 Attached: **{uploaded_file.name}** — ab neeche apna prompt likh kar Send dabao."
+    )
+
+prompt = st.chat_input("AI Buddy se kuch bhi puchiye...")
+
+if prompt and prompt.strip():
+    prompt_text = prompt.strip()
+    display_text = prompt_text
+    llm_content = display_text
+    file_label = None
+    image_b64 = None
+    image_mime = None
+    image_bytes = None
+    chart_fig = None
+
+    if uploaded_file is not None:
+        file_label = uploaded_file.name
+        lower_name = uploaded_file.name.lower()
+
+        if lower_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            image_bytes = uploaded_file.getvalue()
+            image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+            image_mime = uploaded_file.type or "image/jpeg"
+        elif lower_name.endswith(".pdf"):
+            try:
+                pdf_context = extract_pdf_context(uploaded_file)
+                llm_content = f"{display_text}\n\n{pdf_context}"[:MAX_SINGLE_MSG_CHARS]
+            except Exception as file_err:
+                st.error(f"PDF read karne mein dikkat aayi: {file_err}")
+                st.stop()
+        elif lower_name.endswith((".csv", ".xlsx", ".xls")):
+            try:
+                df = load_dataframe(uploaded_file)
+                chosen_target = None
+                if selected_target.strip() and selected_target.strip() in df.columns:
+                    chosen_target = selected_target.strip()
+                elif len(df.columns) > 0:
+                    chosen_target = str(df.columns[-1])
+
+                ml_summary, chart_fig = run_ml_suite(
+                    df,
+                    target_col=chosen_target,
+                    test_size=test_pct / 100.0,
+                )
+                llm_content = f"{display_text}\n\n[ML & DATA SUMMARY]\n{ml_summary}"[
+                    :MAX_SINGLE_MSG_CHARS
+                ]
+            except Exception as file_err:
+                st.error(f"Dataset process karne mein dikkat aayi: {file_err}")
+                st.stop()
+
+    user_msg = {
+        "role": "user",
+        "content": llm_content,
+        "display_text": display_text,
+        "file_label": file_label,
+    }
+    active_chat["messages"].append(user_msg)
+    active_chat["title"] = make_chat_title(active_chat["messages"])
+    active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
+    save_all_chats(st.session_state.chats)
+
+    with st.chat_message("user"):
+        if file_label:
+            st.caption(f"📎 {file_label}")
+        if image_bytes:
+            st.image(image_bytes, width=280)
+        st.markdown(display_text)
+
+    if chart_fig is not None:
+        st.pyplot(chart_fig)
+        plt.close(chart_fig)
+
+    with st.chat_message("assistant"):
+        reply = None
+        last_error = ""
+        messages_payload = build_messages_payload(
+            active_chat["messages"],
+            SYSTEM_INSTRUCTION,
+            image_b64=image_b64,
+            image_mime=image_mime,
+        )
+
+        for attempt in range(2):
+            try:
+                with st.spinner("AI Buddy models aur insights tayar kar raha hai..."):
+                    reply = st.write_stream(
+                        stream_groq_reply(client, selected_model, messages_payload)
+                    )
+                if isinstance(reply, list):
+                    reply = "".join(reply)
+                break
+            except Exception as e:
+                last_error = str(e)
+                if attempt == 0:
+                    time.sleep(1.5)
+
+        if reply:
+            active_chat["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": reply,
+                    "display_text": reply,
+                }
+            )
+            active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
+            save_all_chats(st.session_state.chats)
+        else:
+            st.error(f"Error details: {last_error}")

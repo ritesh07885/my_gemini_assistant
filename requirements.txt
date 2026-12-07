@@ -1,0 +1,9 @@
+streamlit
+groq
+python-dotenv
+pandas
+numpy
+scikit-learn
+matplotlib
+openpyxl
+pypdf
