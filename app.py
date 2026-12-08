@@ -35,8 +35,8 @@ load_dotenv()
 st.set_page_config(page_title="My AI Assistant", page_icon="✨", layout="centered")
 
 DB_FILE = Path(__file__).with_name("users_data.db")
-MAX_HISTORY_MESSAGES = 6
-MAX_SINGLE_MSG_CHARS = 3500
+MAX_HISTORY_MESSAGES = 4
+MAX_SINGLE_MSG_CHARS = 1800
 
 
 # ---------------- DATABASE (POSTGRESQL / SQLITE) ----------------
@@ -588,9 +588,9 @@ def run_ml_suite(
             ax.set_title("Cluster Distribution")
             ax.set_ylabel("Rows")
             plt.tight_layout()
-            return "\n".join(lines)[:2000], fig
+            return "\n".join(lines)[:1800], fig
 
-        return "\n".join(lines)[:2000], None
+        return "\n".join(lines)[:1800], None
 
     work_df = ml_df.dropna(subset=[target_col]).copy()
     if len(work_df) < 10:
@@ -720,7 +720,7 @@ def run_ml_suite(
         ax.set_xlabel("Importance")
 
     plt.tight_layout()
-    return "\n".join(lines)[:2200], fig
+    return "\n".join(lines)[:1800], fig
 
 
 def extract_pdf_context(uploaded_file) -> str:
@@ -736,7 +736,7 @@ def extract_pdf_context(uploaded_file) -> str:
         if txt:
             pages_text.append(f"[Page {i + 1}] {txt}")
 
-    joined = "\n".join(pages_text)[:2200]
+    joined = "\n".join(pages_text)[:1800]
     if not joined:
         return f"[PDF File: {uploaded_file.name}] No selectable text found."
     return f"[EXTRACTED PDF: {uploaded_file.name} | Pages: {len(reader.pages)}]\n{joined}"
@@ -748,7 +748,7 @@ def build_messages_payload(
     image_b64: str | None = None,
     image_mime: str | None = None,
 ) -> list[dict]:
-    payload = [{"role": "system", "content": system_prompt.strip()}]
+    payload = [{"role": "system", "content": system_prompt.strip()[:1200]}]
     recent_history = history[-MAX_HISTORY_MESSAGES:]
 
     for idx, msg in enumerate(recent_history):
