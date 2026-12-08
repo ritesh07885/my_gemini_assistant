@@ -422,6 +422,12 @@ def get_client(key: str) -> Groq:
 @st.cache_data(ttl=300)
 def get_available_models(key: str) -> list[str]:
     excluded_words = ("whisper", "orpheus", "guard", "safeguard")
+    preferred = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "qwen/qwen3-32b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+    ]
     try:
         temp_client = Groq(api_key=key)
         models_resp = temp_client.models.list()
@@ -431,7 +437,11 @@ def get_available_models(key: str) -> list[str]:
             if getattr(m, "id", None)
             and not any(word in m.id.lower() for word in excluded_words)
         ]
-        return sorted(model_ids) if model_ids else ["llama-3.1-8b-instant"]
+        if not model_ids:
+            return ["llama-3.1-8b-instant"]
+        ordered = [m for m in preferred if m in model_ids]
+        others = sorted([m for m in model_ids if m not in ordered])
+        return ordered + others
     except Exception:
         return ["llama-3.1-8b-instant"]
 
@@ -439,14 +449,10 @@ def get_available_models(key: str) -> list[str]:
 client = get_client(api_key)
 
 SYSTEM_INSTRUCTION = f"""
-Tum My AI Assistant ho, aur abhi tum {user_name} ke private workspace mein baat kar rahe ho.
-Kabhi bhi ye mat kaho ki "main file access nahi kar sakta" ya "ye code khud run kar lo" jab direct analysis ya code manga ho.
-
-Rules:
-1. Context mein jo dataset summary, train-test split results, aur ML model metrics (Accuracy, F1, R2, RMSE, top features, clusters) diye gaye hain, unke aadhar par seedha jawab, model comparison, aur insights do.
-2. Agar user prediction, feature impact, ya next steps pooche, toh unhi real numbers ko cite karke points mein batao.
-3. Agar user website, dashboard, ya app maange, toh complete working code turant do.
-4. Natural Hinglish mein crisp aur structured jawab do.
+Tum My AI Assistant ho (ek AI assistant, jiska naam {user_name} nahi hai; {user_name} user hain).
+Kabhi bhi words, syllables, ya lines repeat mat karo.
+Hamesha saaf, natural Hinglish mein chhota aur crisp jawab do.
+Agar dataset, file, ya ML metrics diye gaye hain toh unhi real numbers ke aadhar par seedha jawab do.
 """
 
 st.markdown(
@@ -781,7 +787,9 @@ def stream_groq_reply(
     stream = groq_client.chat.completions.create(
         model=model_name,
         messages=messages_payload,
-        temperature=0.45,
+        temperature=0.3,
+        max_tokens=700,
+        frequency_penalty=0.5,
         stream=True,
     )
     for chunk in stream:
