@@ -11,6 +11,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 from groq import Groq
@@ -38,8 +39,27 @@ MAX_HISTORY_MESSAGES = 6
 MAX_SINGLE_MSG_CHARS = 3500
 
 
-# ---------------- DATABASE & AUTH ----------------
-def get_db():
+# ---------------- DATABASE (POSTGRESQL / SQLITE) ----------------
+def has_pg_secrets() -> bool:
+    try:
+        return "postgres" in st.secrets and bool(st.secrets["postgres"].get("host"))
+    except Exception:
+        return False
+
+
+def get_pg_conn():
+    cfg = st.secrets["postgres"]
+    return psycopg2.connect(
+        host=str(cfg["host"]).strip(),
+        port=int(cfg.get("port", 6543)),
+        dbname=str(cfg.get("dbname", "postgres")).strip(),
+        user=str(cfg["user"]).strip(),
+        password=str(cfg["password"]),
+        sslmode="require",
+    )
+
+
+def get_sqlite_conn():
     conn = sqlite3.connect(DB_FILE, check_same_thread=False)
     conn.execute(
         """
@@ -59,13 +79,35 @@ def get_db():
             title TEXT NOT NULL,
             model TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            messages_json TEXT NOT NULL,
-            FOREIGN KEY (phone) REFERENCES users(phone)
+            messages_json TEXT NOT NULL
         )
         """
     )
     conn.commit()
     return conn
+
+
+def ensure_pg_tables(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                phone TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_chats (
+                chat_id TEXT PRIMARY KEY,
+                phone TEXT NOT NULL REFERENCES users(phone) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                model TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                messages_json TEXT NOT NULL
+            );
+            """
+        )
+    conn.commit()
 
 
 def hash_password(password: str, phone: str) -> str:
@@ -87,52 +129,116 @@ def register_user(name: str, phone: str, password: str) -> tuple[bool, str]:
     if len(password) < 4:
         return False, "Password/PIN kam se kam 4 characters ka rakhein."
 
-    conn = get_db()
-    cur = conn.execute("SELECT phone FROM users WHERE phone = ?", (clean_phone,))
-    if cur.fetchone():
-        return False, "Ye mobile number pehle se registered hai. Login karein."
+    pw_hash = hash_password(password, clean_phone)
+    created = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    conn.execute(
-        "INSERT INTO users (phone, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
-        (
-            clean_phone,
-            clean_name,
-            hash_password(password, clean_phone),
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        ),
-    )
-    conn.commit()
-    return True, "Account ban gaya! Ab Login karein."
+    if has_pg_secrets():
+        conn = get_pg_conn()
+        try:
+            ensure_pg_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT phone FROM users WHERE phone = %s", (clean_phone,))
+                if cur.fetchone():
+                    return False, "Ye mobile number pehle se registered hai. Login karein."
+                cur.execute(
+                    "INSERT INTO users (phone, name, password_hash, created_at) VALUES (%s, %s, %s, %s)",
+                    (clean_phone, clean_name, pw_hash, created),
+                )
+            conn.commit()
+            return True, "Account cloud mein ban gaya! Ab Login karein."
+        finally:
+            conn.close()
+
+    conn = get_sqlite_conn()
+    try:
+        cur = conn.execute("SELECT phone FROM users WHERE phone = ?", (clean_phone,))
+        if cur.fetchone():
+            return False, "Ye mobile number pehle se registered hai. Login karein."
+        conn.execute(
+            "INSERT INTO users (phone, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+            (clean_phone, clean_name, pw_hash, created),
+        )
+        conn.commit()
+        return True, "Account ban gaya! Ab Login karein."
+    finally:
+        conn.close()
 
 
 def authenticate_user(phone: str, password: str) -> tuple[bool, str]:
     clean_phone = phone.strip()
-    conn = get_db()
-    cur = conn.execute(
-        "SELECT name, password_hash FROM users WHERE phone = ?", (clean_phone,)
-    )
-    row = cur.fetchone()
-    if not row:
-        return False, "Is mobile number se koi account nahi mila."
-    name, stored_hash = row
-    if stored_hash != hash_password(password, clean_phone):
-        return False, "Galat password/PIN."
-    return True, name
+    expected_hash = hash_password(password, clean_phone)
+
+    if has_pg_secrets():
+        conn = get_pg_conn()
+        try:
+            ensure_pg_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT name, password_hash FROM users WHERE phone = %s",
+                    (clean_phone,),
+                )
+                row = cur.fetchone()
+            if not row:
+                return False, "Is mobile number se koi account nahi mila."
+            name, stored_hash = row
+            if stored_hash != expected_hash:
+                return False, "Galat password/PIN."
+            return True, name
+        finally:
+            conn.close()
+
+    conn = get_sqlite_conn()
+    try:
+        cur = conn.execute(
+            "SELECT name, password_hash FROM users WHERE phone = ?", (clean_phone,)
+        )
+        row = cur.fetchone()
+        if not row:
+            return False, "Is mobile number se koi account nahi mila."
+        name, stored_hash = row
+        if stored_hash != expected_hash:
+            return False, "Galat password/PIN."
+        return True, name
+    finally:
+        conn.close()
 
 
 def load_user_chats(phone: str) -> dict:
-    conn = get_db()
-    cur = conn.execute(
-        """
-        SELECT chat_id, title, model, updated_at, messages_json
-        FROM user_chats
-        WHERE phone = ?
-        ORDER BY rowid DESC
-        """,
-        (phone,),
-    )
     chats = {}
-    for chat_id, title, model, updated_at, messages_json in cur.fetchall():
+    if has_pg_secrets():
+        conn = get_pg_conn()
+        try:
+            ensure_pg_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT chat_id, title, model, updated_at, messages_json
+                    FROM user_chats
+                    WHERE phone = %s
+                    ORDER BY updated_at DESC
+                    """,
+                    (phone,),
+                )
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+    else:
+        conn = get_sqlite_conn()
+        try:
+            cur = conn.execute(
+                """
+                SELECT chat_id, title, model, updated_at, messages_json
+                FROM user_chats
+                WHERE phone = ?
+                ORDER BY rowid DESC
+                """,
+                (phone,),
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+
+    for chat_id, title, model, updated_at, messages_json in rows:
         try:
             msgs = json.loads(messages_json)
         except Exception:
@@ -160,35 +266,88 @@ def save_single_chat(phone: str, chat_data: dict) -> None:
                 "file_label": m.get("file_label"),
             }
         )
-    conn = get_db()
-    conn.execute(
-        """
-        INSERT INTO user_chats (chat_id, phone, title, model, updated_at, messages_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(chat_id) DO UPDATE SET
-            title = excluded.title,
-            model = excluded.model,
-            updated_at = excluded.updated_at,
-            messages_json = excluded.messages_json
-        """,
-        (
-            chat_data["id"],
-            phone,
-            chat_data.get("title", "Nayi Chat"),
-            chat_data.get("model", ""),
-            chat_data.get("updated_at", ""),
-            json.dumps(clean_msgs, ensure_ascii=False),
-        ),
-    )
-    conn.commit()
+    msgs_str = json.dumps(clean_msgs, ensure_ascii=False)
+    title_val = chat_data.get("title", "Nayi Chat")
+    model_val = chat_data.get("model", "")
+    updated_val = chat_data.get("updated_at", "")
+
+    if has_pg_secrets():
+        conn = get_pg_conn()
+        try:
+            ensure_pg_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO user_chats (chat_id, phone, title, model, updated_at, messages_json)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (chat_id) DO UPDATE SET
+                        title = EXCLUDED.title,
+                        model = EXCLUDED.model,
+                        updated_at = EXCLUDED.updated_at,
+                        messages_json = EXCLUDED.messages_json
+                    """,
+                    (
+                        chat_data["id"],
+                        phone,
+                        title_val,
+                        model_val,
+                        updated_val,
+                        msgs_str,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return
+
+    conn = get_sqlite_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO user_chats (chat_id, phone, title, model, updated_at, messages_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                title = excluded.title,
+                model = excluded.model,
+                updated_at = excluded.updated_at,
+                messages_json = excluded.messages_json
+            """,
+            (
+                chat_data["id"],
+                phone,
+                title_val,
+                model_val,
+                updated_val,
+                msgs_str,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def delete_single_chat(phone: str, chat_id: str) -> None:
-    conn = get_db()
-    conn.execute(
-        "DELETE FROM user_chats WHERE phone = ? AND chat_id = ?", (phone, chat_id)
-    )
-    conn.commit()
+    if has_pg_secrets():
+        conn = get_pg_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM user_chats WHERE phone = %s AND chat_id = %s",
+                    (phone, chat_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return
+
+    conn = get_sqlite_conn()
+    try:
+        conn.execute(
+            "DELETE FROM user_chats WHERE phone = ? AND chat_id = ?", (phone, chat_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ---------------- LOGIN GATE ----------------
@@ -197,7 +356,7 @@ if "auth_user" not in st.session_state:
 
 if st.session_state.auth_user is None:
     st.title("🔐 My AI Assistant — Login")
-    st.caption("Apni personal chat history aur ML workspace access karne ke liye login karein.")
+    st.caption("Apni private chat history aur ML workspace access karne ke liye login karein.")
 
     tab_login, tab_signup = st.tabs(["Login", "Naya Account Banayein"])
 
@@ -207,17 +366,20 @@ if st.session_state.auth_user is None:
             l_pass = st.text_input("Password / PIN", type="password")
             login_btn = st.form_submit_button("Login Karein", use_container_width=True)
             if login_btn:
-                ok, res = authenticate_user(l_phone, l_pass)
-                if ok:
-                    st.session_state.auth_user = {
-                        "phone": l_phone.strip(),
-                        "name": res,
-                    }
-                    st.session_state.pop("chats", None)
-                    st.session_state.pop("active_chat_id", None)
-                    st.rerun()
-                else:
-                    st.error(res)
+                try:
+                    ok, res = authenticate_user(l_phone, l_pass)
+                    if ok:
+                        st.session_state.auth_user = {
+                            "phone": l_phone.strip(),
+                            "name": res,
+                        }
+                        st.session_state.pop("chats", None)
+                        st.session_state.pop("active_chat_id", None)
+                        st.rerun()
+                    else:
+                        st.error(res)
+                except Exception as db_err:
+                    st.error(f"Database connection error: {db_err}")
 
     with tab_signup:
         with st.form("signup_form"):
@@ -226,11 +388,14 @@ if st.session_state.auth_user is None:
             s_pass = st.text_input("Password / PIN Banayein (min 4 chars)", type="password")
             signup_btn = st.form_submit_button("Register Karein", use_container_width=True)
             if signup_btn:
-                ok, msg = register_user(s_name, s_phone, s_pass)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(msg)
+                try:
+                    ok, msg = register_user(s_name, s_phone, s_pass)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
+                except Exception as db_err:
+                    st.error(f"Database connection error: {db_err}")
 
     st.stop()
 
@@ -337,7 +502,7 @@ def create_new_chat_entry(model_name: str) -> dict:
         "id": chat_id,
         "title": "Nayi Chat",
         "model": model_name,
-        "updated_at": datetime.now().strftime("%d %b, %I:%M %p"),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "messages": [],
     }
 
@@ -628,7 +793,11 @@ def stream_groq_reply(
 available_models = get_available_models(api_key)
 
 if "chats" not in st.session_state:
-    st.session_state.chats = load_user_chats(user_phone)
+    try:
+        st.session_state.chats = load_user_chats(user_phone)
+    except Exception as db_err:
+        st.error(f"Chats load karne mein dikkat: {db_err}")
+        st.session_state.chats = {}
 
 if (
     "active_chat_id" not in st.session_state
@@ -786,7 +955,7 @@ if prompt and prompt.strip():
     }
     active_chat["messages"].append(user_msg)
     active_chat["title"] = make_chat_title(active_chat["messages"])
-    active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
+    active_chat["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     save_single_chat(user_phone, active_chat)
 
     with st.chat_message("user"):
@@ -832,7 +1001,7 @@ if prompt and prompt.strip():
                     "display_text": reply,
                 }
             )
-            active_chat["updated_at"] = datetime.now().strftime("%d %b, %I:%M %p")
+            active_chat["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             save_single_chat(user_phone, active_chat)
         else:
             st.error(f"Error details: {last_error}")
