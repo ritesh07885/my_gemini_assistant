@@ -8,3 +8,13 @@ matplotlib
 openpyxl
 pypdf
 psycopg2-binary
+streamlit
+groq
+pandas
+numpy
+matplotlib
+scikit-learn
+psycopg2-binary
+openpyxl
+pypdf
+python-dotenv
