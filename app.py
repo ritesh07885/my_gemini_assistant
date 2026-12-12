@@ -449,12 +449,14 @@ def get_available_models(key: str) -> list[str]:
 client = get_client(api_key)
 
 SYSTEM_INSTRUCTION = f"""
-Tum My AI Assistant ho (ek AI assistant, jiska naam {user_name} nahi hai; {user_name} user hain).
-Kabhi bhi words, syllables, ya lines repeat mat karo.
-Hamesha saaf, natural Hinglish mein chhota aur crisp jawab do.
-Agar dataset, file, ya ML metrics diye gaye hain toh unhi real numbers ke aadhar par seedha jawab do.
+Tum My AI Assistant ho (ek intelligent data & AI assistant; {user_name} user hain).
+STRICT RULES:
+1. Kabhi bhi words, syllables, ya lines repeat mat karo. Hamesha clean, natural Hinglish ya clear English mein jawab do (kabhi Arabic use mat karo).
+2. Agar uploaded dataset ka SQL table 'dataset' available hai aur user data, counts, filters, rankings, ya SQL queries ka actual result maange, toh bina andaza lagaye 'run_sql_on_dataset' tool call karke real SQL queries chalao aur unhi real results ke aadhar par answer do.
+3. Jab user multiple queries (jaise 1 to 10 SQL queries) maange, toh khud columns chunekar alag-alag meaningful SELECT queries chalao aur har query ka actual result + insight do.
 """
 
+# File uploader left side mein (bottom-left) rakha gaya hai, right side se hata kar
 st.markdown(
     """
     <style>
@@ -464,7 +466,8 @@ st.markdown(
     [data-testid="stFileUploader"] {
         position: fixed;
         bottom: 1.05rem;
-        right: 4.5rem;
+        left: 1.2rem;
+        right: auto !important;
         width: auto !important;
         z-index: 999;
     }
@@ -518,6 +521,64 @@ def load_dataframe(uploaded_file) -> pd.DataFrame:
     if name.endswith(".csv"):
         return pd.read_csv(io.BytesIO(uploaded_file.getvalue()))
     return pd.read_excel(io.BytesIO(uploaded_file.getvalue()))
+
+
+# ---------------- SQL ENGINE & AGENTIC TOOL LOOP ----------------
+def prepare_sql_table_from_df(df: pd.DataFrame) -> tuple[sqlite3.Connection, str]:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    safe_df = df.copy()
+    safe_df.columns = [
+        re.sub(r"[^a-zA-Z0-9_]", "_", str(c).strip()).strip("_") or f"col_{i}"
+        for i, c in enumerate(safe_df.columns)
+    ]
+    safe_df.to_sql("dataset", conn, index=False, if_exists="replace")
+    schema_info = (
+        f"Table name: dataset | Rows: {len(safe_df)} | "
+        f"Columns: {', '.join(safe_df.columns.tolist())}"
+    )
+    return conn, schema_info
+
+
+def execute_safe_sql(conn: sqlite3.Connection, query: str) -> str:
+    cleaned = query.strip().rstrip(";")
+    if not re.match(r"^(SELECT|WITH)\b", cleaned, flags=re.IGNORECASE):
+        return "Error: Only SELECT or WITH read-only queries are allowed."
+    try:
+        res_df = pd.read_sql_query(f"{cleaned} LIMIT 25", conn)
+        if res_df.empty:
+            return "Query ran successfully, 0 rows returned."
+        return res_df.to_markdown(index=False)
+    except Exception as e:
+        return f"SQL Error: {e}"
+
+
+SQL_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_sql_on_dataset",
+            "description": (
+                "Execute a read-only SQLite SELECT query on table 'dataset'. "
+                "Call this tool whenever the user asks for SQL queries, actual SQL results, "
+                "aggregations, group-bys, filters, top records, or exact column insights."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sql": {
+                        "type": "string",
+                        "description": "Valid SQLite SELECT query on table 'dataset'.",
+                    },
+                    "purpose": {
+                        "type": "string",
+                        "description": "Short label for what this SQL query checks.",
+                    },
+                },
+                "required": ["sql"],
+            },
+        },
+    }
+]
 
 
 def build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
@@ -751,10 +812,15 @@ def extract_pdf_context(uploaded_file) -> str:
 def build_messages_payload(
     history: list[dict],
     system_prompt: str,
+    sql_schema_note: str | None = None,
     image_b64: str | None = None,
     image_mime: str | None = None,
 ) -> list[dict]:
-    payload = [{"role": "system", "content": system_prompt.strip()[:1200]}]
+    sys_txt = system_prompt.strip()
+    if sql_schema_note:
+        sys_txt += f"\nACTIVE SQL TABLE CONTEXT: {sql_schema_note[:500]}"
+
+    payload = [{"role": "system", "content": sys_txt[:1500]}]
     recent_history = history[-MAX_HISTORY_MESSAGES:]
 
     for idx, msg in enumerate(recent_history):
@@ -781,21 +847,81 @@ def build_messages_payload(
     return payload
 
 
-def stream_groq_reply(
-    groq_client: Groq, model_name: str, messages_payload: list[dict]
-):
+def run_agent_response(
+    groq_client: Groq,
+    model_name: str,
+    messages_payload: list[dict],
+    sql_conn: sqlite3.Connection | None,
+    max_steps: int = 10,
+) -> tuple[str, list[dict]]:
+    working_msgs = list(messages_payload)
+    sql_logs: list[dict] = []
+
+    if sql_conn is not None:
+        for _ in range(max_steps):
+            resp = groq_client.chat.completions.create(
+                model=model_name,
+                messages=working_msgs,
+                tools=SQL_TOOLS,
+                tool_choice="auto",
+                temperature=0.2,
+                max_tokens=1000,
+            )
+            msg = resp.choices[0].message
+            tool_calls = getattr(msg, "tool_calls", None) or []
+
+            if not tool_calls:
+                return (msg.content or "").strip(), sql_logs
+
+            working_msgs.append(
+                {
+                    "role": "assistant",
+                    "content": msg.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+            )
+
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    args = {}
+                sql_q = args.get("sql", "")
+                purpose = args.get("purpose", "SQL Query")
+                result_txt = execute_safe_sql(sql_conn, sql_q)
+                sql_logs.append({"purpose": purpose, "sql": sql_q, "result": result_txt})
+                working_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result_txt[:2200],
+                    }
+                )
+
     stream = groq_client.chat.completions.create(
         model=model_name,
-        messages=messages_payload,
+        messages=working_msgs,
         temperature=0.3,
-        max_tokens=700,
+        max_tokens=900,
         frequency_penalty=0.5,
         stream=True,
     )
+    chunks = []
     for chunk in stream:
         delta = chunk.choices[0].delta.content if chunk.choices else None
         if delta:
-            yield delta
+            chunks.append(delta)
+    return "".join(chunks).strip(), sql_logs
 
 
 available_models = get_available_models(api_key)
@@ -819,7 +945,11 @@ if (
         st.session_state.active_chat_id = new_entry["id"]
         save_single_chat(user_phone, new_entry)
 
+if "sql_engines" not in st.session_state:
+    st.session_state.sql_engines = {}
+
 active_chat = st.session_state.chats[st.session_state.active_chat_id]
+active_sql_pack = st.session_state.sql_engines.get(st.session_state.active_chat_id)
 
 with st.sidebar:
     st.markdown(f"👤 **{user_name}** (`{user_phone}`)")
@@ -856,6 +986,9 @@ with st.sidebar:
         placeholder="e.g. target / price / churn",
     )
 
+    if active_sql_pack:
+        st.caption(f"🗄️ Active SQL Table: `{active_sql_pack['schema']}`")
+
     st.divider()
     st.subheader("🕒 Aapki Chat History")
 
@@ -877,6 +1010,7 @@ with st.sidebar:
         if st.button("🗑️ Delete Current Chat", use_container_width=True):
             del_id = st.session_state.active_chat_id
             delete_single_chat(user_phone, del_id)
+            st.session_state.sql_engines.pop(del_id, None)
             del st.session_state.chats[del_id]
             if not st.session_state.chats:
                 fresh = create_new_chat_entry(selected_model)
@@ -886,7 +1020,7 @@ with st.sidebar:
             st.rerun()
 
 st.title("✨ My AI Assistant")
-st.caption(f"Welcome, {user_name} — Private Data Science, ML & Code Workspace")
+st.caption(f"Welcome, {user_name} — Autonomous SQL, ML & Code Workspace")
 
 for msg in active_chat["messages"]:
     with st.chat_message(msg["role"]):
@@ -937,6 +1071,15 @@ if prompt and prompt.strip():
         elif lower_name.endswith((".csv", ".xlsx", ".xls")):
             try:
                 df = load_dataframe(uploaded_file)
+                sql_conn, schema_info = prepare_sql_table_from_df(df)
+                st.session_state.sql_engines[st.session_state.active_chat_id] = {
+                    "conn": sql_conn,
+                    "schema": schema_info,
+                }
+                active_sql_pack = st.session_state.sql_engines[
+                    st.session_state.active_chat_id
+                ]
+
                 chosen_target = None
                 if selected_target.strip() and selected_target.strip() in df.columns:
                     chosen_target = selected_target.strip()
@@ -948,9 +1091,10 @@ if prompt and prompt.strip():
                     target_col=chosen_target,
                     test_size=test_pct / 100.0,
                 )
-                llm_content = f"{display_text}\n\n[ML & DATA SUMMARY]\n{ml_summary}"[
-                    :MAX_SINGLE_MSG_CHARS
-                ]
+                llm_content = (
+                    f"{display_text}\n\n[SQL SCHEMA]\n{schema_info}\n\n"
+                    f"[ML & DATA SUMMARY]\n{ml_summary}"
+                )[:MAX_SINGLE_MSG_CHARS]
             except Exception as file_err:
                 st.error(f"Dataset process karne mein dikkat aayi: {file_err}")
                 st.stop()
@@ -979,22 +1123,30 @@ if prompt and prompt.strip():
 
     with st.chat_message("assistant"):
         reply = None
+        sql_logs = []
         last_error = ""
+        sql_conn_obj = active_sql_pack["conn"] if active_sql_pack else None
+        sql_schema_str = active_sql_pack["schema"] if active_sql_pack else None
+
         messages_payload = build_messages_payload(
             active_chat["messages"],
             SYSTEM_INSTRUCTION,
+            sql_schema_note=sql_schema_str,
             image_b64=image_b64,
             image_mime=image_mime,
         )
 
         for attempt in range(2):
             try:
-                with st.spinner("My AI Assistant models aur insights tayar kar raha hai..."):
-                    reply = st.write_stream(
-                        stream_groq_reply(client, selected_model, messages_payload)
+                with st.spinner(
+                    "My AI Assistant SQL queries aur insights tayar kar raha hai..."
+                ):
+                    reply, sql_logs = run_agent_response(
+                        client,
+                        selected_model,
+                        messages_payload,
+                        sql_conn=sql_conn_obj,
                     )
-                if isinstance(reply, list):
-                    reply = "".join(reply)
                 break
             except Exception as e:
                 last_error = str(e)
@@ -1002,6 +1154,14 @@ if prompt and prompt.strip():
                     time.sleep(1.5)
 
         if reply:
+            if sql_logs:
+                with st.expander(f"🧮 Executed {len(sql_logs)} Real SQL Queries"):
+                    for i, item in enumerate(sql_logs, 1):
+                        st.markdown(f"**{i}. {item['purpose']}**")
+                        st.code(item["sql"], language="sql")
+                        st.markdown(item["result"])
+
+            st.markdown(reply)
             active_chat["messages"].append(
                 {
                     "role": "assistant",
