@@ -454,11 +454,12 @@ def get_available_models(key: str) -> list[str]:
 client = get_client(api_key)
 
 SYSTEM_INSTRUCTION = f"""
-Tum My AI Assistant ho (ek intelligent data & AI assistant; {user_name} user hain).
+Tum My AI Assistant ho (ek intelligent data analysis & AI assistant; {user_name} user hain).
 STRICT RULES:
 1. Kabhi bhi words, syllables, ya lines repeat mat karo. Hamesha clean, natural Hinglish ya clear English mein jawab do (kabhi Arabic use mat karo).
-2. Agar user koi Python package install karne ko kahe ya kisi missing library ki wajah se error aaye, toh 'install_python_package' tool call karke us package ko install karo aur phir kaam aage badhao.
-3. Agar uploaded dataset ka SQL table 'dataset' available hai aur user data, counts, filters, rankings, ya SQL queries ka actual result maange, toh bina andaza lagaye 'run_sql_on_dataset' tool call karke real SQL queries chalao aur unhi real results ke aadhar par answer do.
+2. JAB TAK USER KHUD CODE NA MAANGE, TAB TAK CODE BLOCKS (```) YA PYTHON/SQL CODE MAT DIKHAO—SIRF SEEDHA RESULT, DATA TABLES, AUR INSIGHTS DO.
+3. Agar user koi Python package install karne ko kahe ya kisi missing library ki wajah se error aaye, toh 'install_python_package' tool call karke chupchap install karo aur result batao.
+4. Agar uploaded dataset ka SQL table 'dataset' available hai aur user data, counts, filters, rankings, ya queries ka result maange, toh bina code dikhaye 'run_sql_on_dataset' tool se real result nikalo aur seedha output/insights do.
 """
 
 # File uploader left side mein (bottom-left)
@@ -528,7 +529,7 @@ def load_dataframe(uploaded_file) -> pd.DataFrame:
     return pd.read_excel(io.BytesIO(uploaded_file.getvalue()))
 
 
-# ---------------- AUTO PIP INSTALLER & SQL ENGINE ----------------
+# ---------------- AUTO PIP INSTALLER & SQL TOOL OPTION ----------------
 def install_pip_package(package_name: str) -> str:
     clean_pkg = package_name.strip()
     if clean_pkg.lower().startswith("pip install "):
@@ -616,9 +617,8 @@ AGENT_TOOLS = [
         "function": {
             "name": "run_sql_on_dataset",
             "description": (
-                "Execute a read-only SQLite SELECT query on table 'dataset'. "
-                "Call this tool whenever the user asks for SQL queries, actual SQL results, "
-                "aggregations, group-bys, filters, top records, or exact column insights."
+                "Optional data-analysis tool: execute a read-only SQLite SELECT query on table 'dataset'. "
+                "Use when analyzing uploaded data for counts, filters, rankings, group-bys, or exact results."
             ),
             "parameters": {
                 "type": "object",
@@ -629,7 +629,7 @@ AGENT_TOOLS = [
                     },
                     "purpose": {
                         "type": "string",
-                        "description": "Short label for what this SQL query checks.",
+                        "description": "Short label for what this check extracts.",
                     },
                 },
                 "required": ["sql"],
@@ -910,13 +910,16 @@ def run_agent_response(
     model_name: str,
     messages_payload: list[dict],
     sql_conn: sqlite3.Connection | None,
+    enable_sql_option: bool = True,
     max_steps: int = 10,
 ) -> tuple[str, list[dict], list[str]]:
     working_msgs = list(messages_payload)
     sql_logs: list[dict] = []
     pkg_logs: list[str] = []
 
-    active_tools = list(AGENT_TOOLS) if sql_conn is not None else [AGENT_TOOLS[0]]
+    active_tools = [AGENT_TOOLS[0]]
+    if sql_conn is not None and enable_sql_option:
+        active_tools.append(AGENT_TOOLS[1])
 
     for _ in range(max_steps):
         resp = groq_client.chat.completions.create(
@@ -971,7 +974,7 @@ def run_agent_response(
                 )
             elif fn_name == "run_sql_on_dataset" and sql_conn is not None:
                 sql_q = args.get("sql", "")
-                purpose = args.get("purpose", "SQL Query")
+                purpose = args.get("purpose", "Data Check")
                 result_txt = execute_safe_sql(sql_conn, sql_q)
                 sql_logs.append({"purpose": purpose, "sql": sql_q, "result": result_txt})
                 working_msgs.append(
@@ -1040,15 +1043,8 @@ with st.sidebar:
     active_chat["model"] = selected_model
 
     st.divider()
-    st.subheader("📦 Quick Pip Install")
-    quick_pkg = st.text_input("Package name", placeholder="e.g. seaborn")
-    if st.button("Install Package", use_container_width=True) and quick_pkg.strip():
-        with st.spinner(f"Installing {quick_pkg.strip()}..."):
-            res_msg = install_pip_package(quick_pkg.strip())
-        st.info(res_msg)
-
-    st.divider()
-    st.subheader("🧪 DS & ML Settings")
+    st.subheader("🧪 Data Analysis & ML Settings")
+    use_sql_option = st.checkbox("SQL Query Option Enable Karein", value=True)
     test_pct = st.slider("Test Split (%)", min_value=10, max_value=40, value=20, step=5)
     selected_target = st.text_input(
         "Target Column (optional)",
@@ -1056,7 +1052,15 @@ with st.sidebar:
     )
 
     if active_sql_pack:
-        st.caption(f"🗄️ Active SQL Table: `{active_sql_pack['schema']}`")
+        st.caption(f"🗄️ Active Dataset: `{active_sql_pack['schema']}`")
+
+    st.divider()
+    st.subheader("📦 Quick Pip Install")
+    quick_pkg = st.text_input("Package name", placeholder="e.g. seaborn")
+    if st.button("Install Package", use_container_width=True) and quick_pkg.strip():
+        with st.spinner(f"Installing {quick_pkg.strip()}..."):
+            res_msg = install_pip_package(quick_pkg.strip())
+        st.info(res_msg)
 
     st.divider()
     st.subheader("🕒 Aapki Chat History")
@@ -1089,7 +1093,7 @@ with st.sidebar:
             st.rerun()
 
 st.title("✨ My AI Assistant")
-st.caption(f"Welcome, {user_name} — Autonomous SQL, ML & Code Workspace")
+st.caption(f"Welcome, {user_name} — Data Analysis, ML & Insights Workspace")
 
 for msg in active_chat["messages"]:
     with st.chat_message(msg["role"]):
@@ -1161,7 +1165,7 @@ if prompt and prompt.strip():
                     test_size=test_pct / 100.0,
                 )
                 llm_content = (
-                    f"{display_text}\n\n[SQL SCHEMA]\n{schema_info}\n\n"
+                    f"{display_text}\n\n[DATA SCHEMA]\n{schema_info}\n\n"
                     f"[ML & DATA SUMMARY]\n{ml_summary}"
                 )[:MAX_SINGLE_MSG_CHARS]
             except Exception as file_err:
@@ -1209,13 +1213,14 @@ if prompt and prompt.strip():
         for attempt in range(2):
             try:
                 with st.spinner(
-                    "My AI Assistant packages, SQL queries aur insights handle kar raha hai..."
+                    "My AI Assistant data analysis aur results tayar kar raha hai..."
                 ):
                     reply, sql_logs, pkg_logs = run_agent_response(
                         client,
                         selected_model,
                         messages_payload,
                         sql_conn=sql_conn_obj,
+                        enable_sql_option=use_sql_option,
                     )
                 break
             except Exception as e:
@@ -1230,10 +1235,9 @@ if prompt and prompt.strip():
                         st.markdown(f"- {p_msg}")
 
             if sql_logs:
-                with st.expander(f"🧮 Executed {len(sql_logs)} Real SQL Queries"):
+                with st.expander(f"📊 Data Results ({len(sql_logs)} Checks)"):
                     for i, item in enumerate(sql_logs, 1):
                         st.markdown(f"**{i}. {item['purpose']}**")
-                        st.code(item["sql"], language="sql")
                         st.markdown(item["result"])
 
             st.markdown(reply)
