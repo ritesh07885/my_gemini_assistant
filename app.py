@@ -1,13 +1,17 @@
 import base64
 import hashlib
+import importlib
 import io
 import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -37,6 +41,7 @@ st.set_page_config(page_title="My AI Assistant", page_icon="✨", layout="center
 DB_FILE = Path(__file__).with_name("users_data.db")
 MAX_HISTORY_MESSAGES = 4
 MAX_SINGLE_MSG_CHARS = 1800
+PKG_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 # ---------------- DATABASE (POSTGRESQL / SQLITE) ----------------
@@ -452,11 +457,11 @@ SYSTEM_INSTRUCTION = f"""
 Tum My AI Assistant ho (ek intelligent data & AI assistant; {user_name} user hain).
 STRICT RULES:
 1. Kabhi bhi words, syllables, ya lines repeat mat karo. Hamesha clean, natural Hinglish ya clear English mein jawab do (kabhi Arabic use mat karo).
-2. Agar uploaded dataset ka SQL table 'dataset' available hai aur user data, counts, filters, rankings, ya SQL queries ka actual result maange, toh bina andaza lagaye 'run_sql_on_dataset' tool call karke real SQL queries chalao aur unhi real results ke aadhar par answer do.
-3. Jab user multiple queries (jaise 1 to 10 SQL queries) maange, toh khud columns chunekar alag-alag meaningful SELECT queries chalao aur har query ka actual result + insight do.
+2. Agar user koi Python package install karne ko kahe ya kisi missing library ki wajah se error aaye, toh 'install_python_package' tool call karke us package ko install karo aur phir kaam aage badhao.
+3. Agar uploaded dataset ka SQL table 'dataset' available hai aur user data, counts, filters, rankings, ya SQL queries ka actual result maange, toh bina andaza lagaye 'run_sql_on_dataset' tool call karke real SQL queries chalao aur unhi real results ke aadhar par answer do.
 """
 
-# File uploader left side mein (bottom-left) rakha gaya hai, right side se hata kar
+# File uploader left side mein (bottom-left)
 st.markdown(
     """
     <style>
@@ -523,7 +528,40 @@ def load_dataframe(uploaded_file) -> pd.DataFrame:
     return pd.read_excel(io.BytesIO(uploaded_file.getvalue()))
 
 
-# ---------------- SQL ENGINE & AGENTIC TOOL LOOP ----------------
+# ---------------- AUTO PIP INSTALLER & SQL ENGINE ----------------
+def install_pip_package(package_name: str) -> str:
+    clean_pkg = package_name.strip()
+    if clean_pkg.lower().startswith("pip install "):
+        clean_pkg = clean_pkg.split(" ", 2)[-1].strip()
+    if not PKG_NAME_PATTERN.fullmatch(clean_pkg):
+        return f"Invalid package name: '{clean_pkg}'. Only standard PyPI package names are allowed."
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", clean_pkg],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        importlib.invalidate_caches()
+        if proc.returncode == 0:
+            return f"Successfully installed '{clean_pkg}'."
+        err_tail = (proc.stderr or proc.stdout or "Unknown pip error")[-600:]
+        return f"Failed to install '{clean_pkg}': {err_tail}"
+    except Exception as exc:
+        return f"Error installing '{clean_pkg}': {exc}"
+
+
+def dataframe_to_markdown_table(df: pd.DataFrame) -> str:
+    cols = [str(c) for c in df.columns]
+    header = "| " + " | ".join(cols) + " |"
+    divider = "| " + " | ".join(["---"] * len(cols)) + " |"
+    rows = []
+    for _, row in df.iterrows():
+        vals = [str(v).replace("|", "\\|").replace("\n", " ")[:60] for v in row]
+        rows.append("| " + " | ".join(vals) + " |")
+    return "\n".join([header, divider] + rows)
+
+
 def prepare_sql_table_from_df(df: pd.DataFrame) -> tuple[sqlite3.Connection, str]:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     safe_df = df.copy()
@@ -547,12 +585,32 @@ def execute_safe_sql(conn: sqlite3.Connection, query: str) -> str:
         res_df = pd.read_sql_query(f"{cleaned} LIMIT 25", conn)
         if res_df.empty:
             return "Query ran successfully, 0 rows returned."
-        return res_df.to_markdown(index=False)
+        return dataframe_to_markdown_table(res_df)
     except Exception as e:
         return f"SQL Error: {e}"
 
 
-SQL_TOOLS = [
+AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "install_python_package",
+            "description": (
+                "Install a Python package using pip when the user asks to install a package "
+                "or when a missing module/dependency error occurs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "package": {
+                        "type": "string",
+                        "description": "PyPI package name to install, e.g. 'tabulate', 'seaborn', 'plotly'.",
+                    },
+                },
+                "required": ["package"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -577,7 +635,7 @@ SQL_TOOLS = [
                 "required": ["sql"],
             },
         },
-    }
+    },
 ]
 
 
@@ -853,49 +911,65 @@ def run_agent_response(
     messages_payload: list[dict],
     sql_conn: sqlite3.Connection | None,
     max_steps: int = 10,
-) -> tuple[str, list[dict]]:
+) -> tuple[str, list[dict], list[str]]:
     working_msgs = list(messages_payload)
     sql_logs: list[dict] = []
+    pkg_logs: list[str] = []
 
-    if sql_conn is not None:
-        for _ in range(max_steps):
-            resp = groq_client.chat.completions.create(
-                model=model_name,
-                messages=working_msgs,
-                tools=SQL_TOOLS,
-                tool_choice="auto",
-                temperature=0.2,
-                max_tokens=1000,
-            )
-            msg = resp.choices[0].message
-            tool_calls = getattr(msg, "tool_calls", None) or []
+    active_tools = list(AGENT_TOOLS) if sql_conn is not None else [AGENT_TOOLS[0]]
 
-            if not tool_calls:
-                return (msg.content or "").strip(), sql_logs
+    for _ in range(max_steps):
+        resp = groq_client.chat.completions.create(
+            model=model_name,
+            messages=working_msgs,
+            tools=active_tools,
+            tool_choice="auto",
+            temperature=0.2,
+            max_tokens=1000,
+        )
+        msg = resp.choices[0].message
+        tool_calls = getattr(msg, "tool_calls", None) or []
 
-            working_msgs.append(
-                {
-                    "role": "assistant",
-                    "content": msg.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
-                            },
-                        }
-                        for tc in tool_calls
-                    ],
-                }
-            )
+        if not tool_calls:
+            return (msg.content or "").strip(), sql_logs, pkg_logs
 
-            for tc in tool_calls:
-                try:
-                    args = json.loads(tc.function.arguments or "{}")
-                except Exception:
-                    args = {}
+        working_msgs.append(
+            {
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in tool_calls
+                ],
+            }
+        )
+
+        for tc in tool_calls:
+            fn_name = tc.function.name
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except Exception:
+                args = {}
+
+            if fn_name == "install_python_package":
+                pkg_name = str(args.get("package", "")).strip()
+                install_res = install_pip_package(pkg_name)
+                pkg_logs.append(install_res)
+                working_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": install_res[:1500],
+                    }
+                )
+            elif fn_name == "run_sql_on_dataset" and sql_conn is not None:
                 sql_q = args.get("sql", "")
                 purpose = args.get("purpose", "SQL Query")
                 result_txt = execute_safe_sql(sql_conn, sql_q)
@@ -908,20 +982,7 @@ def run_agent_response(
                     }
                 )
 
-    stream = groq_client.chat.completions.create(
-        model=model_name,
-        messages=working_msgs,
-        temperature=0.3,
-        max_tokens=900,
-        frequency_penalty=0.5,
-        stream=True,
-    )
-    chunks = []
-    for chunk in stream:
-        delta = chunk.choices[0].delta.content if chunk.choices else None
-        if delta:
-            chunks.append(delta)
-    return "".join(chunks).strip(), sql_logs
+    return "Maximum steps reached.", sql_logs, pkg_logs
 
 
 available_models = get_available_models(api_key)
@@ -977,6 +1038,14 @@ with st.sidebar:
     )
     selected_model = st.selectbox("Model", available_models, index=model_idx)
     active_chat["model"] = selected_model
+
+    st.divider()
+    st.subheader("📦 Quick Pip Install")
+    quick_pkg = st.text_input("Package name", placeholder="e.g. seaborn")
+    if st.button("Install Package", use_container_width=True) and quick_pkg.strip():
+        with st.spinner(f"Installing {quick_pkg.strip()}..."):
+            res_msg = install_pip_package(quick_pkg.strip())
+        st.info(res_msg)
 
     st.divider()
     st.subheader("🧪 DS & ML Settings")
@@ -1124,6 +1193,7 @@ if prompt and prompt.strip():
     with st.chat_message("assistant"):
         reply = None
         sql_logs = []
+        pkg_logs = []
         last_error = ""
         sql_conn_obj = active_sql_pack["conn"] if active_sql_pack else None
         sql_schema_str = active_sql_pack["schema"] if active_sql_pack else None
@@ -1139,9 +1209,9 @@ if prompt and prompt.strip():
         for attempt in range(2):
             try:
                 with st.spinner(
-                    "My AI Assistant SQL queries aur insights tayar kar raha hai..."
+                    "My AI Assistant packages, SQL queries aur insights handle kar raha hai..."
                 ):
-                    reply, sql_logs = run_agent_response(
+                    reply, sql_logs, pkg_logs = run_agent_response(
                         client,
                         selected_model,
                         messages_payload,
@@ -1154,6 +1224,11 @@ if prompt and prompt.strip():
                     time.sleep(1.5)
 
         if reply:
+            if pkg_logs:
+                with st.expander(f"📦 Installed {len(pkg_logs)} Package(s)"):
+                    for p_msg in pkg_logs:
+                        st.markdown(f"- {p_msg}")
+
             if sql_logs:
                 with st.expander(f"🧮 Executed {len(sql_logs)} Real SQL Queries"):
                     for i, item in enumerate(sql_logs, 1):
